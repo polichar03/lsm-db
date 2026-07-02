@@ -2,18 +2,18 @@ use lsm_db::Db;
 
 #[test]
 fn put_get_delete_works() {
-    let mut db = Db::new();
+    let mut db = Db::new("wal_test1.log").unwrap();
 
     db.put(b"apple".to_vec(), b"10".to_vec()).unwrap();
     assert_eq!(db.get(b"apple"), Some(b"10".to_vec()));
 
-    db.delete(b"apple".to_vec());
+    db.delete(b"apple".to_vec()).unwrap();
     assert_eq!(db.get(b"apple"), None);
 }
 
 #[test]
 fn sorted_iteration_works() {
-    let mut db = Db::new();
+    let mut db = Db::new("wal_test2.log").unwrap();
 
     db.put(b"banana".to_vec(), b"2".to_vec()).unwrap();
     db.put(b"apple".to_vec(), b"1".to_vec()).unwrap();

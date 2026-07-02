@@ -21,7 +21,7 @@ impl MemTable for BTreeMemTable {
     }
 
     fn delete(&mut self, key: Vec<u8>) {
-        self.entries.remove(&key);
+        self.entries.insert(key, Entry::Tombstone);
     }
 
     fn get(&self, key: &[u8]) -> Option<Entry> {
