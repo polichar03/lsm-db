@@ -6,6 +6,7 @@ pub trait MemTable{
     fn get(&self, key: &[u8]) -> Option<Entry>;
     fn iter_sorted(&self) -> Vec<(Vec<u8>, Entry)>;
     fn len(&self) -> usize;
+    fn clear(&mut self);
     fn is_empty(&self) -> bool {
         self.len() == 0
     }

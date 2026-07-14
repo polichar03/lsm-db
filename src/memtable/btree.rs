@@ -35,4 +35,8 @@ impl MemTable for BTreeMemTable {
     fn len(&self) -> usize {
         self.entries.len()
     }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
 }

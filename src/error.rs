@@ -4,6 +4,7 @@ use std::fmt::{Display, Formatter};
 pub enum DbError {
     Io(std::io::Error),
     CorruptedWal(&'static str),
+    InvalidCompressionType,
 }
 
 impl Display for DbError {
@@ -11,6 +12,7 @@ impl Display for DbError {
         match self {
             DbError::Io(e) => write!(f, "io error: {e}"),
             DbError::CorruptedWal(msg) => write!(f, "corrupted wal: {msg}"),
+            DbError::InvalidCompressionType => write!(f, "invalid compression type"),
         }
     }
 }
