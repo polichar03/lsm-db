@@ -33,12 +33,15 @@ impl Db<BTreeMemTable> {
         let sst_dir = PathBuf::from(&config.storage.sst_dir);
         std::fs::create_dir_all(&sst_dir)?;
 
+<<<<<<< HEAD
         // Crash recovery: remove incomplete manifest writes
         let temp_manifest = sst_dir.join("MANIFEST.json.tmp");
         if temp_manifest.exists() {
             let _ = std::fs::remove_file(&temp_manifest);
         }
 
+=======
+>>>>>>> origin/main
         let manifest_path = sst_dir.join("MANIFEST.json");
         let mut manifest = if manifest_path.exists() {
             Manifest::load(&manifest_path)?
@@ -47,7 +50,10 @@ impl Db<BTreeMemTable> {
         };
 
         let mut next_file_id = 0u32;
+<<<<<<< HEAD
         let mut known_file_ids = std::collections::HashSet::new();
+=======
+>>>>>>> origin/main
 
         // Scan for existing SSTable files and load metadata
         if let Ok(entries) = std::fs::read_dir(&sst_dir) {
@@ -66,7 +72,10 @@ impl Db<BTreeMemTable> {
                                                 if let Some(level) = manifest.get_level(level_idx) {
                                                     if level.files.iter().any(|f| f.id == id_str) {
                                                         found = true;
+<<<<<<< HEAD
                                                         known_file_ids.insert(id_str);
+=======
+>>>>>>> origin/main
                                                         break;
                                                     }
                                                 }
@@ -74,7 +83,10 @@ impl Db<BTreeMemTable> {
                                             if !found {
                                                 // File exists but not in manifest - add to level 0
                                                 manifest.add_file(0, id_str, min_key, max_key)?;
+<<<<<<< HEAD
                                                 known_file_ids.insert(id_str);
+=======
+>>>>>>> origin/main
                                             }
                                             next_file_id = next_file_id.max(id_str + 1);
                                         }
@@ -87,6 +99,7 @@ impl Db<BTreeMemTable> {
             }
         }
 
+<<<<<<< HEAD
         // Crash recovery: remove orphaned SSTable files not in manifest
         if let Ok(entries) = std::fs::read_dir(&sst_dir) {
             for entry in entries.flatten() {
@@ -104,6 +117,9 @@ impl Db<BTreeMemTable> {
         }
 
         manifest.save_atomic(&manifest_path)?;
+=======
+        manifest.save(&manifest_path)?;
+>>>>>>> origin/main
 
         Ok(Self {
             memtable,
@@ -232,9 +248,15 @@ impl<M: MemTable> Db<M> {
         let (min_key, max_key) = (entries[0].0.clone(), entries[entries.len() - 1].0.clone());
         self.manifest.add_file(0, file_id, min_key, max_key)?;
 
+<<<<<<< HEAD
         // Save manifest atomically
         let manifest_path = self.sst_dir.join("MANIFEST.json");
         self.manifest.save_atomic(&manifest_path)?;
+=======
+        // Save manifest
+        let manifest_path = self.sst_dir.join("MANIFEST.json");
+        self.manifest.save(&manifest_path)?;
+>>>>>>> origin/main
 
         self.memtable.clear();
 
@@ -337,6 +359,7 @@ impl<M: MemTable> Db<M> {
         let output_path = self.sst_dir.join(format!("{:06}.sst", output_id));
 
         // Merge all input files
+<<<<<<< HEAD
         // Returns true if output file was created, false if result was empty
         let output_created = compactor::merge_sstables(input_files, output_path.clone(), compression)?;
 
@@ -354,6 +377,18 @@ impl<M: MemTable> Db<M> {
         }
 
         // Remove input files from manifest and disk
+=======
+        compactor::merge_sstables(input_files, output_path.clone(), compression)?;
+
+        // Get output file's key range
+        let output_sst = SSTable::open(&output_path)?;
+        let (out_min_key, out_max_key) = output_sst.key_range()?;
+
+        // Update manifest: add output file to next level
+        self.manifest.add_file(next_level, output_id, out_min_key, out_max_key)?;
+
+        // Remove input files from manifest
+>>>>>>> origin/main
         for (level_idx, id) in input_ids {
             self.manifest.remove_file(level_idx, id)?;
             // Delete file from disk
@@ -361,9 +396,15 @@ impl<M: MemTable> Db<M> {
             let _ = std::fs::remove_file(path);
         }
 
+<<<<<<< HEAD
         // Save manifest atomically
         let manifest_path = self.sst_dir.join("MANIFEST.json");
         self.manifest.save_atomic(&manifest_path)?;
+=======
+        // Save manifest
+        let manifest_path = self.sst_dir.join("MANIFEST.json");
+        self.manifest.save(&manifest_path)?;
+>>>>>>> origin/main
 
         Ok(())
     }

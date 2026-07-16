@@ -15,6 +15,7 @@ fn put_get_delete_works() {
 }
 
 #[test]
+<<<<<<< HEAD
 fn all_tombstone_merge() {
     std::fs::remove_dir_all("sst").ok();
     let mut db: Db<BTreeMemTable> = Db::with_memtable(BTreeMemTable::new());
@@ -143,6 +144,8 @@ fn reads_during_compaction() {
 }
 
 #[test]
+=======
+>>>>>>> origin/main
 fn sorted_iteration_works() {
     std::fs::remove_dir_all("sst").ok();
     std::fs::remove_file("wal_test2.log").ok();
@@ -333,6 +336,7 @@ fn cascading_compaction_l0_to_l1() {
 }
 
 #[test]
+<<<<<<< HEAD
 fn crash_recovery_orphaned_files() {
     std::fs::remove_dir_all("sst").ok();
 
@@ -386,6 +390,8 @@ fn crash_recovery_incomplete_manifest() {
 }
 
 #[test]
+=======
+>>>>>>> origin/main
 fn cascading_compaction_l0_to_l1_to_l2() {
     std::fs::remove_dir_all("sst").ok();
     let mut db: Db<BTreeMemTable> = Db::with_memtable(BTreeMemTable::new());

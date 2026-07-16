@@ -72,6 +72,7 @@ impl Manifest {
         Ok(())
     }
 
+<<<<<<< HEAD
     pub fn save_atomic<P: AsRef<Path>>(&self, path: P) -> Result<(), DbError> {
         let path_ref = path.as_ref();
         let temp_path = path_ref.with_file_name(
@@ -96,6 +97,8 @@ impl Manifest {
         Ok(())
     }
 
+=======
+>>>>>>> origin/main
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, DbError> {
         let json = std::fs::read_to_string(path)
             .map_err(|_| DbError::CorruptedWal("failed to read manifest"))?;

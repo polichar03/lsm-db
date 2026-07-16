@@ -12,7 +12,11 @@ pub fn merge_sstables(
     input_files: Vec<PathBuf>,
     output_path: PathBuf,
     compression: CompressionType,
+<<<<<<< HEAD
 ) -> Result<bool, DbError> {
+=======
+) -> Result<(), DbError> {
+>>>>>>> origin/main
     if input_files.is_empty() {
         return Err(DbError::CorruptedWal("no input files for merge"));
     }
@@ -26,9 +30,14 @@ pub fn merge_sstables(
         all_entries.extend(entries);
     }
 
+<<<<<<< HEAD
     // If no entries at all, nothing to merge
     if all_entries.is_empty() {
         return Ok(false);  // Return false: no output file created
+=======
+    if all_entries.is_empty() {
+        return Err(DbError::CorruptedWal("no entries to merge"));
+>>>>>>> origin/main
     }
 
     // Sort by key (already mostly sorted since input files are sorted)
@@ -62,13 +71,22 @@ pub fn merge_sstables(
     // Filter out tombstones
     deduped.retain(|(_, entry)| !matches!(entry, Entry::Tombstone));
 
+<<<<<<< HEAD
     // If all entries were tombstones, nothing to write
     if deduped.is_empty() {
         return Ok(false);  // Return false: no output file created
+=======
+    if deduped.is_empty() {
+        return Err(DbError::CorruptedWal("all entries are tombstones"));
+>>>>>>> origin/main
     }
 
     // Write to new SSTable
     SSTable::create(output_path, deduped, compression)?;
 
+<<<<<<< HEAD
     Ok(true)  // Return true: output file was created
+=======
+    Ok(())
+>>>>>>> origin/main
 }
