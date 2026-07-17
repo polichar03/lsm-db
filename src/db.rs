@@ -8,6 +8,7 @@ use crate::{
     manifest::Manifest,
     compactor,
     config::Config,
+    stats::{LsmStats, StatsCollector},
 };
 use std::path::PathBuf;
 
@@ -18,6 +19,8 @@ pub struct Db<M: MemTable = BTreeMemTable> {
     sst_dir: PathBuf,
     manifest: Manifest,
     next_file_id: u32,
+    stats: LsmStats,
+    stats_collector: StatsCollector,
 }
 
 impl Db<BTreeMemTable> {
@@ -128,6 +131,8 @@ impl Db<BTreeMemTable> {
             sst_dir,
             manifest,
             next_file_id,
+            stats: LsmStats::new(),
+            stats_collector: StatsCollector::new(),
         })
     }
 }
@@ -151,6 +156,8 @@ impl<M: MemTable> Db<M> {
             sst_dir,
             manifest: Manifest::new().init_levels(config.compaction.max_levels),
             next_file_id: 0,
+            stats: LsmStats::new(),
+            stats_collector: StatsCollector::new(),
         }
     }
 
@@ -225,6 +232,36 @@ impl<M: MemTable> Db<M> {
 
     pub fn level_file_count(&self, level: u32) -> usize {
         self.manifest.get_level(level).map(|l| l.files.len()).unwrap_or(0)
+    }
+
+    pub fn get_stats(&self) -> LsmStats {
+        let mut stats = self.stats.clone();
+
+        // Update with current state
+        stats.memtable_size = self.memtable.len();
+        stats.level_file_counts.clear();
+        stats.level_sizes.clear();
+
+        // Collect level stats
+        for level_idx in 0..self.manifest.levels.len() {
+            let level = self.manifest.get_level(level_idx as u32).unwrap();
+            stats.level_file_counts.push(level.files.len());
+
+            // Calculate total size for this level
+            let level_size: u64 = level.files.iter()
+                .map(|f| {
+                    let path = self.sst_dir.join(format!("{:06}.sst", f.id));
+                    std::fs::metadata(&path).ok().map(|m| m.len()).unwrap_or(0)
+                })
+                .sum();
+            stats.level_sizes.push(level_size);
+        }
+
+        stats
+    }
+
+    pub fn print_stats(&self) {
+        self.get_stats().print_summary();
     }
 
     pub fn clear_memtable(&mut self) {

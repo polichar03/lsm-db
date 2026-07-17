@@ -8,6 +8,8 @@ pub mod sst;
 pub mod manifest;
 pub mod compactor;
 pub mod config;
+pub mod bloom_filter;
+pub mod stats;
 
 pub use db::Db;
 pub use entry::Entry;

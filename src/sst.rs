@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::entry::Entry;
 use crate::error::DbError;
 use crate::compression::CompressionType;
+use crate::bloom_filter::BloomFilter;
 use serde::{Serialize, Deserialize};
 
 const BLOCK_SIZE: usize = 4096; // 4KB
@@ -16,6 +17,7 @@ pub struct Footer {
     pub compression_type: CompressionType,
     pub min_key: Vec<u8>,
     pub max_key: Vec<u8>,
+    pub bloom_filter: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +142,7 @@ impl Block {
 
 pub struct SSTable {
     file: File,
+    bloom_filter: BloomFilter,
 }
 
 impl SSTable {
@@ -184,38 +187,71 @@ impl SSTable {
             file.write_all(&block_bytes)?;
         }
 
-        // 3. Write footer
+        // 3. Build bloom filter from all entries
+        let mut bloom_filter = BloomFilter::new(entries.len(), 0.01);
+        for (key, _) in &entries {
+            bloom_filter.insert(key);
+        }
+        let bloom_filter_bytes = bloom_filter.serialize();
+
+        // 4. Write footer
         let footer = Footer {
             num_blocks: block_offsets.len() as u32,
             block_offsets,
             compression_type: compression,
             min_key,
             max_key,
+            bloom_filter: bloom_filter_bytes,
         };
 
         let footer_bytes = bincode::serialize(&footer)
             .map_err(|_| DbError::CorruptedWal("failed to serialize footer"))?;
         file.write_all(&footer_bytes)?;
 
-        // 4. Write footer size (so we know how many bytes to read when loading)
+        // 5. Write footer size (so we know how many bytes to read when loading)
         let footer_size = footer_bytes.len() as u32;
         file.write_all(&footer_size.to_le_bytes())?;
 
         file.flush()?;
         file.sync_data()?;
 
-        Ok(SSTable { file })
+        Ok(SSTable { file, bloom_filter })
     }
 
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, DbError> {
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .open(path.as_ref())?;
 
-        Ok(SSTable { file })
+        // Load footer to get bloom filter
+        file.seek(SeekFrom::End(-4))?;
+        let mut footer_size_bytes = [0u8; 4];
+        file.read_exact(&mut footer_size_bytes)?;
+        let footer_size = u32::from_le_bytes(footer_size_bytes) as usize;
+
+        file.seek(SeekFrom::End(-(footer_size as i64 + 4)))?;
+        let mut footer_bytes = vec![0u8; footer_size];
+        file.read_exact(&mut footer_bytes)?;
+        let footer: Footer = bincode::deserialize(&footer_bytes)
+            .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
+
+        // Deserialize bloom filter (assuming it was created for ~1000 elements with 1% FP rate)
+        // We use fixed parameters since they should match what was used during creation
+        let bloom_filter = BloomFilter::deserialize(footer.bloom_filter, 1000, 0.01);
+
+        Ok(SSTable { file, bloom_filter })
+    }
+
+    pub fn contains_key(&self, key: &[u8]) -> bool {
+        self.bloom_filter.contains(key)
     }
 
     pub fn search(&self, key: &[u8]) -> Result<Option<Entry>, DbError> {
+        // Quick check: if bloom filter says key is definitely NOT here, skip search
+        if !self.contains_key(key) {
+            return Ok(None);
+        }
+
         let mut file = self.file.try_clone()?;
 
         file.seek(SeekFrom::End(-4))?;

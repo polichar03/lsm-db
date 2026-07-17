@@ -144,8 +144,60 @@ fn reads_during_compaction() {
 }
 
 #[test]
-=======
->>>>>>> origin/main
+fn benchmark_write_performance() {
+    std::fs::remove_dir_all("sst").ok();
+    let mut db: Db<BTreeMemTable> = Db::with_memtable(BTreeMemTable::new());
+
+    println!("\n=== Benchmark: 10,000 Entries ===");
+    let start = std::time::Instant::now();
+
+    for i in 0..10000 {
+        let key = format!("key_{:05}", i);
+        let val = format!("value_{}", i);
+        db.put(key.into_bytes(), val.into_bytes()).unwrap();
+    }
+
+    let elapsed = start.elapsed();
+    println!("Write time: {} ms", elapsed.as_millis());
+    println!("Throughput: {:.0} ops/sec", 10000.0 / elapsed.as_secs_f64());
+
+    db.print_stats();
+
+    println!("\n=== Benchmark: Random Reads ===");
+    let start = std::time::Instant::now();
+    let mut found = 0;
+
+    for i in (0..10000).step_by(10) {
+        let key = format!("key_{:05}", i);
+        if db.get(key.as_bytes()).is_some() {
+            found += 1;
+        }
+    }
+
+    let elapsed = start.elapsed();
+    println!("Read 1000 keys in {} ms", elapsed.as_millis());
+    println!("Found: {} keys", found);
+    println!("Throughput: {:.0} ops/sec", 1000.0 / elapsed.as_secs_f64());
+
+    println!("\n=== Benchmark: Negative Lookups (bloom filters) ===");
+    let start = std::time::Instant::now();
+    let mut not_found = 0;
+
+    for i in 10000..11000 {
+        let key = format!("key_{:05}", i);
+        if db.get(key.as_bytes()).is_none() {
+            not_found += 1;
+        }
+    }
+
+    let elapsed = start.elapsed();
+    println!("Checked 1000 non-existent keys in {} ms", elapsed.as_millis());
+    println!("Throughput: {:.0} ops/sec", 1000.0 / elapsed.as_secs_f64());
+
+    std::fs::remove_dir_all("sst").ok();
+}
+
+#[test]
 fn sorted_iteration_works() {
     std::fs::remove_dir_all("sst").ok();
     std::fs::remove_file("wal_test2.log").ok();
