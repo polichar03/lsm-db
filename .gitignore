@@ -1,2 +1,38 @@
-/target
+# Rust/Cargo
+/target/
+Cargo.lock
+**/*.rs.bk
+*.pdb
+
+# LSM Runtime Files (generated during execution)
+sst/
+sst_*/
+sst_ycsb/
+rocksdb_*/
+rocksdb_ycsb/
+rocksdb/
+*.sst
+wal*.log
+MANIFEST.json
+*.db
+
+# IDE/Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
 .DS_Store
+*.iml
+
+# Test artifacts
+test_db/
+bench_db/
+/tmp/
+
+# Environment
+.env
+.env.local
+
+# OS
+Thumbs.db

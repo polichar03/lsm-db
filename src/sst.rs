@@ -167,9 +167,11 @@ impl SSTable {
 
         let mut block_offsets = Vec::new();
         let mut current_block = Block::new(compression);
+        let mut bloom_filter = BloomFilter::new(entries.len(), 0.01);
 
-        // 1. Split entries into blocks
+        // 1. Split entries into blocks and build bloom filter
         for (key, entry) in entries {
+            bloom_filter.insert(&key);
             current_block.add_entry(key, entry);
 
             if current_block.is_full() {
@@ -187,11 +189,7 @@ impl SSTable {
             file.write_all(&block_bytes)?;
         }
 
-        // 3. Build bloom filter from all entries
-        let mut bloom_filter = BloomFilter::new(entries.len(), 0.01);
-        for (key, _) in &entries {
-            bloom_filter.insert(key);
-        }
+        // 3. Serialize bloom filter
         let bloom_filter_bytes = bloom_filter.serialize();
 
         // 4. Write footer
@@ -213,7 +211,7 @@ impl SSTable {
         file.write_all(&footer_size.to_le_bytes())?;
 
         file.flush()?;
-        file.sync_data()?;
+        file.sync_all()?;  // Use sync_all instead of sync_data for more thorough sync
 
         Ok(SSTable { file, bloom_filter })
     }

@@ -10,6 +10,7 @@ pub mod compactor;
 pub mod config;
 pub mod bloom_filter;
 pub mod stats;
+pub mod iterator;
 
 pub use db::Db;
 pub use entry::Entry;

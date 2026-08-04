@@ -15,7 +15,6 @@ fn put_get_delete_works() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn all_tombstone_merge() {
     std::fs::remove_dir_all("sst").ok();
     let mut db: Db<BTreeMemTable> = Db::with_memtable(BTreeMemTable::new());
@@ -388,7 +387,6 @@ fn cascading_compaction_l0_to_l1() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn crash_recovery_orphaned_files() {
     std::fs::remove_dir_all("sst").ok();
 
@@ -442,8 +440,6 @@ fn crash_recovery_incomplete_manifest() {
 }
 
 #[test]
-=======
->>>>>>> origin/main
 fn cascading_compaction_l0_to_l1_to_l2() {
     std::fs::remove_dir_all("sst").ok();
     let mut db: Db<BTreeMemTable> = Db::with_memtable(BTreeMemTable::new());
@@ -489,4 +485,76 @@ fn cascading_compaction_l0_to_l1_to_l2() {
         assert_eq!(db.get(key.as_bytes()), Some(val.into_bytes()),
                    "Failed to find key_{:06}", i);
     }
+}
+
+#[test]
+fn test_range_iterator() {
+    std::fs::remove_dir_all("sst").ok();
+    let mut db: Db<BTreeMemTable> = Db::with_memtable(BTreeMemTable::new());
+
+    // Write data to create multiple levels
+    for i in 0..5000 {
+        let key = format!("key_{:04}", i);
+        let val = format!("value_{}", i);
+        db.put(key.into_bytes(), val.into_bytes()).unwrap();
+    }
+
+    println!("Data written. Levels: L0={}, L1={}, L2={}",
+             db.level_file_count(0), db.level_file_count(1), db.level_file_count(2));
+
+    // Test 1: Query a range that spans memtable and multiple levels
+    let min_key = b"key_0100".to_vec();
+    let max_key = b"key_0200".to_vec();
+
+    let mut range_iter = db.get_range(&min_key, &max_key).unwrap();
+    let mut count = 0;
+    let mut results = Vec::new();
+
+    while let Some((key, value)) = range_iter.next() {
+        count += 1;
+        results.push((key.clone(), value.clone()));
+        // Verify key is in range
+        assert!(key >= min_key && key <= max_key, "Key out of range: {:?}", String::from_utf8_lossy(&key));
+    }
+
+    println!("Range query [key_0100, key_0200] returned {} entries", count);
+    assert!(count >= 100, "Should find at least 100 keys in range, got {}", count);
+
+    // Verify no duplicates (deduplication works)
+    let unique_keys: std::collections::HashSet<_> = results.iter().map(|(k, _)| k.clone()).collect();
+    assert_eq!(unique_keys.len(), count, "Found {} results but {} unique keys", count, unique_keys.len());
+
+    // Test 2: Query different range
+    let min_key2 = b"key_1000".to_vec();
+    let max_key2 = b"key_1100".to_vec();
+
+    let mut range_iter2 = db.get_range(&min_key2, &max_key2).unwrap();
+    let mut count2 = 0;
+
+    while let Some((key, value)) = range_iter2.next() {
+        count2 += 1;
+        // Verify correct range
+        assert!(key >= min_key2 && key <= max_key2, "Key out of range: {:?}", String::from_utf8_lossy(&key));
+        // Verify value is correct
+        let expected_idx = key[4..].iter()
+            .fold(0usize, |acc, &b| acc * 10 + (b - b'0') as usize);
+        let expected_val = format!("value_{}", expected_idx);
+        assert_eq!(value, expected_val.into_bytes(), "Value mismatch for key {:?}", String::from_utf8_lossy(&key));
+    }
+
+    println!("Range query [key_1000, key_1100] returned {} entries", count2);
+    assert!(count2 >= 100, "Should find at least 100 keys in second range, got {}", count2);
+
+    // Test 3: Full range query
+    let mut range_iter3 = db.get_range(b"key_0000", b"key_9999").unwrap();
+    let mut count3 = 0;
+
+    while let Some(_) = range_iter3.next() {
+        count3 += 1;
+    }
+
+    println!("Full range query returned {} entries", count3);
+    assert!(count3 >= 5000, "Should find at least 5000 keys in full range, got {}", count3);
+
+    std::fs::remove_dir_all("sst").ok();
 }
