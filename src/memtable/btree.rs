@@ -39,4 +39,11 @@ impl MemTable for BTreeMemTable {
     fn clear(&mut self) {
         self.entries.clear();
     }
+
+    fn batch_put(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) {
+        // Optimized batch insert: insert all at once instead of individual locks
+        for (key, value) in entries {
+            self.entries.insert(key, Entry::Value(value));
+        }
+    }
 }

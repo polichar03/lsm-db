@@ -9,7 +9,7 @@ block_size = 4096
 
 [compaction]
 # Number of entries in memtable before flushing to SSTable
-flush_threshold = 1024
+flush_threshold = 8192
 
 # Number of Level 0 files before triggering compaction
 level_0_threshold = 4

@@ -167,6 +167,35 @@ impl<M: MemTable> Db<M> {
         Ok(())
     }
 
+    pub fn batch_put(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), DbError> {
+        // Batch insert multiple key-value pairs with single flush check
+        // More efficient than individual put() calls when loading bulk data
+        self.memtable.batch_put(entries);
+
+        // Auto-flush if memtable exceeds threshold
+        if self.needs_flush() {
+            self.flush(CompressionType::Snappy)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn batch_put_with_timing(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(std::time::Duration, std::time::Duration), DbError> {
+        use std::time::Instant;
+
+        let insert_start = Instant::now();
+        self.memtable.batch_put(entries);
+        let insert_time = insert_start.elapsed();
+
+        let flush_start = Instant::now();
+        if self.needs_flush() {
+            self.flush(CompressionType::Snappy)?;
+        }
+        let flush_time = flush_start.elapsed();
+
+        Ok((insert_time, flush_time))
+    }
+
     pub fn delete(&mut self, key: Vec<u8>) -> Result<(), DbError> {
         // Note: We intentionally skip WAL on delete() to avoid disk I/O overhead
         // Trade-off: unflushed deletes in memtable are lost on crash (acceptable)

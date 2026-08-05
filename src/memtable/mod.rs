@@ -10,6 +10,13 @@ pub trait MemTable{
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    // Batch insert multiple key-value pairs (reduces lock overhead)
+    fn batch_put(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) {
+        for (key, value) in entries {
+            self.put(key, value);
+        }
+    }
 }
 
 pub mod btree;
