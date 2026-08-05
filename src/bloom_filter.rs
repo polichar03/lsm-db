@@ -82,8 +82,24 @@ impl BloomFilter {
         }
     }
 
+    pub fn deserialize_with_params(data: Vec<u8>, num_bits: usize, num_hashes: usize) -> Self {
+        BloomFilter {
+            bits: data,
+            num_bits,
+            num_hashes,
+        }
+    }
+
     pub fn size_bytes(&self) -> usize {
         self.bits.len()
+    }
+
+    pub fn get_num_bits(&self) -> usize {
+        self.num_bits
+    }
+
+    pub fn get_num_hashes(&self) -> usize {
+        self.num_hashes
     }
 }
 

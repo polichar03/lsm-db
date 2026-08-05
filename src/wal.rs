@@ -15,6 +15,8 @@ pub enum WalRecord {
 
 pub struct Wal {
     file: File,
+    batch_size: usize,     // Number of writes before sync
+    batch_count: usize,    // Current writes since last sync
 }
 
 
@@ -26,7 +28,11 @@ impl Wal{
             .create(true)
             .open(path.as_ref())?;
         file.seek(SeekFrom::End(0))?;
-        Ok(Wal { file })    
+        Ok(Wal {
+            file,
+            batch_size: 100,  // Sync every 100 writes
+            batch_count: 0,
+        })
     }
 
     pub fn append(&mut self, record: WalRecord) -> Result<(), DbError> {
@@ -45,13 +51,29 @@ impl Wal{
             }
         }
 
-        self.file.flush()?;
-        self.file.sync_data()?;
+        self.batch_count += 1;
+
+        // Only sync every batch_size writes
+        if self.batch_count >= self.batch_size {
+            self.file.flush()?;
+            self.file.sync_data()?;
+            self.batch_count = 0;
+        } else {
+            self.file.flush()?;  // Still flush to buffer, just don't sync to disk
+        }
         Ok(())
     }
 
     pub fn append_delete(&mut self, key: Vec<u8>) -> Result<(), DbError> {
         self.append(WalRecord::Delete(key))
+    }
+
+    // Force a sync to disk (for critical points like flush)
+    pub fn sync(&mut self) -> Result<(), DbError> {
+        self.file.flush()?;
+        self.file.sync_data()?;
+        self.batch_count = 0;
+        Ok(())
     }
 
     fn write_len(file: &mut File, len: usize) -> Result<(), DbError> {

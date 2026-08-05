@@ -12,16 +12,20 @@ use crate::{
     iterator::{DbRangeIterator, LevelRangeIterator},
 };
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock, mpsc};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
 
 pub struct Db<M: MemTable = BTreeMemTable> {
     memtable: M,
     wal: Option<Wal>,
     flush_threshold: usize,
     sst_dir: PathBuf,
-    manifest: Manifest,
-    next_file_id: u32,
+    manifest: Arc<RwLock<Manifest>>,
+    next_file_id: Arc<AtomicU32>,
     stats: LsmStats,
     stats_collector: StatsCollector,
+    compression: CompressionType,
 }
 
 impl Db<BTreeMemTable> {
@@ -114,10 +118,11 @@ impl Db<BTreeMemTable> {
             wal: Some(wal),
             flush_threshold: config.compaction.flush_threshold,
             sst_dir,
-            manifest,
-            next_file_id,
+            manifest: Arc::new(RwLock::new(manifest)),
+            next_file_id: Arc::new(AtomicU32::new(next_file_id)),
             stats: LsmStats::new(),
             stats_collector: StatsCollector::new(),
+            compression: CompressionType::Snappy,
         })
     }
 }
@@ -139,10 +144,11 @@ impl<M: MemTable> Db<M> {
             wal: None,
             flush_threshold: config.compaction.flush_threshold,
             sst_dir,
-            manifest: Manifest::new().init_levels(config.compaction.max_levels),
-            next_file_id: 0,
+            manifest: Arc::new(RwLock::new(Manifest::new().init_levels(config.compaction.max_levels))),
+            next_file_id: Arc::new(AtomicU32::new(0)),
             stats: LsmStats::new(),
             stats_collector: StatsCollector::new(),
+            compression: CompressionType::Snappy,
         }
     }
 
@@ -184,8 +190,9 @@ impl<M: MemTable> Db<M> {
         }
 
         // Search SSTables by level (0 is newest)
-        for level_idx in 0..self.manifest.levels.len() {
-            if let Some(level) = self.manifest.get_level(level_idx as u32) {
+        let manifest = self.manifest.read().unwrap();
+        for level_idx in 0..manifest.levels.len() {
+            if let Some(level) = manifest.get_level(level_idx as u32) {
                 for file in &level.files {
                     let path = self.sst_dir.join(format!("{:06}.sst", file.id));
                     if let Ok(sst) = SSTable::open(&path) {
@@ -219,8 +226,9 @@ impl<M: MemTable> Db<M> {
         // Create level iterators for each level
         let mut level_iterators = Vec::new();
 
-        for level_idx in 0..self.manifest.levels.len() {
-            if let Some(level) = self.manifest.get_level(level_idx as u32) {
+        let manifest = self.manifest.read().unwrap();
+        for level_idx in 0..manifest.levels.len() {
+            if let Some(level) = manifest.get_level(level_idx as u32) {
                 // Find files that overlap with the key range
                 let overlapping_files: Vec<PathBuf> = level
                     .files
@@ -261,7 +269,8 @@ impl<M: MemTable> Db<M> {
     }
 
     pub fn level_file_count(&self, level: u32) -> usize {
-        self.manifest.get_level(level).map(|l| l.files.len()).unwrap_or(0)
+        let manifest = self.manifest.read().unwrap();
+        manifest.get_level(level).map(|l| l.files.len()).unwrap_or(0)
     }
 
     pub fn get_stats(&self) -> LsmStats {
@@ -273,8 +282,9 @@ impl<M: MemTable> Db<M> {
         stats.level_sizes.clear();
 
         // Collect level stats
-        for level_idx in 0..self.manifest.levels.len() {
-            let level = self.manifest.get_level(level_idx as u32).unwrap();
+        let manifest = self.manifest.read().unwrap();
+        for level_idx in 0..manifest.levels.len() {
+            let level = manifest.get_level(level_idx as u32).unwrap();
             stats.level_file_counts.push(level.files.len());
 
             // Calculate total size for this level
@@ -304,8 +314,7 @@ impl<M: MemTable> Db<M> {
         }
 
         let entries = self.memtable.iter_sorted();
-        let file_id = self.next_file_id;
-        self.next_file_id += 1;
+        let file_id = self.next_file_id.fetch_add(1, Ordering::SeqCst);
 
         let sst_path = self.sst_dir.join(format!("{:06}.sst", file_id));
 
@@ -313,18 +322,23 @@ impl<M: MemTable> Db<M> {
 
         // Add to manifest
         let (min_key, max_key) = (entries[0].0.clone(), entries[entries.len() - 1].0.clone());
-        self.manifest.add_file(0, file_id, min_key, max_key)?;
+        {
+            let mut manifest = self.manifest.write().unwrap();
+            manifest.add_file(0, file_id, min_key, max_key)?;
 
-        // Save manifest atomically
-        let manifest_path = self.sst_dir.join("MANIFEST.json");
-        self.manifest.save_atomic(&manifest_path)?;
+            // Save manifest atomically
+            let manifest_path = self.sst_dir.join("MANIFEST.json");
+            manifest.save_atomic(&manifest_path)?;
+        }
 
         self.memtable.clear();
 
-        // Auto-compact if Level 0 exceeds threshold
-        if self.level_file_count(0) >= 4 {
-            self.compact(compression)?;
+        // Sync WAL to ensure memtable data is durably stored before we clear it
+        if let Some(wal) = &mut self.wal {
+            wal.sync()?;
         }
+
+        // Note: Compaction is now async - call spawn_compactor() in background thread
 
         Ok(())
     }
@@ -332,7 +346,8 @@ impl<M: MemTable> Db<M> {
     fn find_overlapping_files(&self, level: u32, min_key: &[u8], max_key: &[u8]) -> Vec<(u32, PathBuf)> {
         let mut overlapping = Vec::new();
 
-        if let Some(level_meta) = self.manifest.get_level(level) {
+        let manifest = self.manifest.read().unwrap();
+        if let Some(level_meta) = manifest.get_level(level) {
             for file in &level_meta.files {
                 if compactor::ranges_overlap(min_key, max_key, &file.min_key, &file.max_key) {
                     let path = self.sst_dir.join(format!("{:06}.sst", file.id));
@@ -362,8 +377,13 @@ impl<M: MemTable> Db<M> {
         while changed {
             changed = false;
 
+            let levels_len = {
+                let manifest = self.manifest.read().unwrap();
+                manifest.levels.len()
+            };
+
             // Check each level (except max level which has nowhere to compact to)
-            for level in 0..self.manifest.levels.len().saturating_sub(1) {
+            for level in 0..levels_len.saturating_sub(1) {
                 let level_u32 = level as u32;
                 let threshold = self.threshold_for_level(level_u32);
                 let file_count = self.level_file_count(level_u32);
@@ -385,13 +405,16 @@ impl<M: MemTable> Db<M> {
         let mut min_key_range = Vec::new();
         let mut max_key_range = Vec::new();
 
-        // Collect all files from level to compact
-        if let Some(level_meta) = self.manifest.get_level(level) {
-            for file in &level_meta.files {
-                input_files.push(self.sst_dir.join(format!("{:06}.sst", file.id)));
-                input_ids.push((level, file.id));
-                min_key_range.push(file.min_key.clone());
-                max_key_range.push(file.max_key.clone());
+        // Collect all files from level to compact (scope locks)
+        {
+            let manifest = self.manifest.read().unwrap();
+            if let Some(level_meta) = manifest.get_level(level) {
+                for file in &level_meta.files {
+                    input_files.push(self.sst_dir.join(format!("{:06}.sst", file.id)));
+                    input_ids.push((level, file.id));
+                    min_key_range.push(file.min_key.clone());
+                    max_key_range.push(file.max_key.clone());
+                }
             }
         }
 
@@ -415,38 +438,189 @@ impl<M: MemTable> Db<M> {
         }
 
         // Create output file
-        let output_id = self.next_file_id;
-        self.next_file_id += 1;
+        let output_id = self.next_file_id.fetch_add(1, Ordering::SeqCst);
         let output_path = self.sst_dir.join(format!("{:06}.sst", output_id));
 
         // Merge all input files
         // Returns true if output file was created, false if result was empty
         let output_created = compactor::merge_sstables(input_files, output_path.clone(), compression)?;
 
-        // Only add to manifest if output file was created
-        if output_created {
-            // Get output file's key range
-            let output_sst = SSTable::open(&output_path)?;
-            let (out_min_key, out_max_key) = output_sst.key_range()?;
+        // Update manifest (scope locks)
+        {
+            let mut manifest = self.manifest.write().unwrap();
 
-            // Update manifest: add output file to next level
-            self.manifest.add_file(next_level, output_id, out_min_key, out_max_key)?;
-        } else {
-            // No output file (all tombstones): reuse the output_id for next time
-            self.next_file_id -= 1;
+            // Only add to manifest if output file was created
+            if output_created {
+                // Get output file's key range
+                let output_sst = SSTable::open(&output_path)?;
+                let (out_min_key, out_max_key) = output_sst.key_range()?;
+
+                // Update manifest: add output file to next level
+                manifest.add_file(next_level, output_id, out_min_key, out_max_key)?;
+            } else {
+                // No output file (all tombstones): reuse the output_id for next time
+                self.next_file_id.fetch_sub(1, Ordering::SeqCst);
+            }
+
+            // Remove input files from manifest and disk
+            for (level_idx, id) in input_ids {
+                manifest.remove_file(level_idx, id)?;
+                // Delete file from disk
+                let path = self.sst_dir.join(format!("{:06}.sst", id));
+                let _ = std::fs::remove_file(path);
+            }
+
+            // Save manifest atomically
+            let manifest_path = self.sst_dir.join("MANIFEST.json");
+            manifest.save_atomic(&manifest_path)?;
         }
 
-        // Remove input files from manifest and disk
-        for (level_idx, id) in input_ids {
-            self.manifest.remove_file(level_idx, id)?;
-            // Delete file from disk
-            let path = self.sst_dir.join(format!("{:06}.sst", id));
-            let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    pub fn get_manifest(&self) -> Arc<RwLock<Manifest>> {
+        Arc::clone(&self.manifest)
+    }
+
+    pub fn get_next_file_id(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.next_file_id)
+    }
+
+    pub fn get_sst_dir(&self) -> PathBuf {
+        self.sst_dir.clone()
+    }
+
+    pub fn get_compression(&self) -> CompressionType {
+        self.compression
+    }
+
+    pub fn spawn_background_compaction(&self, check_interval_ms: u64) -> std::thread::JoinHandle<()> {
+        let manifest = Arc::clone(&self.manifest);
+        let next_file_id = Arc::clone(&self.next_file_id);
+        let sst_dir = self.sst_dir.clone();
+        let compression = self.compression;
+
+        thread::spawn(move || {
+            loop {
+                thread::sleep(std::time::Duration::from_millis(check_interval_ms));
+
+                // Check if any level needs compaction
+                let threshold_configs = vec![
+                    (0, 4),
+                    (1, 40),
+                    (2, 400),
+                    (3, 4000),
+                ];
+
+                for (level, threshold) in threshold_configs {
+                    loop {
+                        let file_count = {
+                            let m = manifest.read().unwrap();
+                            m.get_level(level).map(|l| l.files.len()).unwrap_or(0)
+                        };
+
+                        if file_count >= threshold {
+                            // Do compaction
+                            if let Err(_) = Self::compact_background(
+                                &manifest,
+                                &next_file_id,
+                                &sst_dir,
+                                compression,
+                                level,
+                            ) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn compact_background(
+        manifest: &Arc<RwLock<Manifest>>,
+        next_file_id: &Arc<AtomicU32>,
+        sst_dir: &PathBuf,
+        compression: CompressionType,
+        level: u32,
+    ) -> Result<(), DbError> {
+        let mut input_files = Vec::new();
+        let mut input_ids = Vec::new();
+        let mut min_key_range = Vec::new();
+        let mut max_key_range = Vec::new();
+
+        // Collect files from level
+        {
+            let m = manifest.read().unwrap();
+            if let Some(level_meta) = m.get_level(level) {
+                for file in &level_meta.files {
+                    input_files.push(sst_dir.join(format!("{:06}.sst", file.id)));
+                    input_ids.push((level, file.id));
+                    min_key_range.push(file.min_key.clone());
+                    max_key_range.push(file.max_key.clone());
+                }
+            }
         }
 
-        // Save manifest atomically
-        let manifest_path = self.sst_dir.join("MANIFEST.json");
-        self.manifest.save_atomic(&manifest_path)?;
+        if input_files.is_empty() {
+            return Ok(());
+        }
+
+        // Find key range
+        min_key_range.sort();
+        max_key_range.sort();
+        let overall_min = min_key_range[0].clone();
+        let overall_max = max_key_range[max_key_range.len() - 1].clone();
+
+        // Find overlapping files in next level
+        let next_level = level + 1;
+        let overlapping_next_level = {
+            let m = manifest.read().unwrap();
+            if let Some(level_meta) = m.get_level(next_level) {
+                level_meta.files.iter()
+                    .filter(|f| compactor::ranges_overlap(&overall_min, &overall_max, &f.min_key, &f.max_key))
+                    .map(|f| (f.id, sst_dir.join(format!("{:06}.sst", f.id))))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        };
+
+        for (id, path) in overlapping_next_level {
+            input_files.push(path);
+            input_ids.push((next_level, id));
+        }
+
+        // Create output file
+        let output_id = next_file_id.fetch_add(1, Ordering::SeqCst);
+        let output_path = sst_dir.join(format!("{:06}.sst", output_id));
+
+        // Merge
+        let output_created = compactor::merge_sstables(input_files, output_path.clone(), compression)?;
+
+        // Update manifest
+        {
+            let mut m = manifest.write().unwrap();
+
+            if output_created {
+                let output_sst = SSTable::open(&output_path)?;
+                let (out_min_key, out_max_key) = output_sst.key_range()?;
+                m.add_file(next_level, output_id, out_min_key, out_max_key)?;
+            } else {
+                next_file_id.fetch_sub(1, Ordering::SeqCst);
+            }
+
+            for (level_idx, id) in input_ids {
+                m.remove_file(level_idx, id)?;
+                let path = sst_dir.join(format!("{:06}.sst", id));
+                let _ = std::fs::remove_file(path);
+            }
+
+            let manifest_path = sst_dir.join("MANIFEST.json");
+            m.save_atomic(&manifest_path)?;
+        }
 
         Ok(())
     }

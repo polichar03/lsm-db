@@ -18,6 +18,8 @@ pub struct Footer {
     pub min_key: Vec<u8>,
     pub max_key: Vec<u8>,
     pub bloom_filter: Vec<u8>,
+    pub bloom_filter_num_bits: usize,
+    pub bloom_filter_num_hashes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,6 +202,8 @@ impl SSTable {
             min_key,
             max_key,
             bloom_filter: bloom_filter_bytes,
+            bloom_filter_num_bits: bloom_filter.get_num_bits(),
+            bloom_filter_num_hashes: bloom_filter.get_num_hashes(),
         };
 
         let footer_bytes = bincode::serialize(&footer)
@@ -233,9 +237,12 @@ impl SSTable {
         let footer: Footer = bincode::deserialize(&footer_bytes)
             .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
 
-        // Deserialize bloom filter (assuming it was created for ~1000 elements with 1% FP rate)
-        // We use fixed parameters since they should match what was used during creation
-        let bloom_filter = BloomFilter::deserialize(footer.bloom_filter, 1000, 0.01);
+        // Deserialize bloom filter using the stored metadata
+        let bloom_filter = BloomFilter::deserialize_with_params(
+            footer.bloom_filter,
+            footer.bloom_filter_num_bits,
+            footer.bloom_filter_num_hashes,
+        );
 
         Ok(SSTable { file, bloom_filter })
     }

@@ -131,6 +131,13 @@ impl YcsbBenchmarkLsm {
         std::fs::remove_file("wal_ycsb.log").ok();
 
         let db = Db::new("wal_ycsb.log").unwrap();
+
+        // Spawn background compaction thread (check every 100ms)
+        let _compactor = db.spawn_background_compaction(100);
+
+        // Note: We intentionally don't join the compactor thread since it runs indefinitely.
+        // It will be cleaned up when the process exits.
+
         Self { db }
     }
 
