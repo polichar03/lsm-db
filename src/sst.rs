@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use memmap2::Mmap;
 
 use crate::entry::Entry;
 use crate::error::DbError;
@@ -144,6 +145,7 @@ impl Block {
 
 pub struct SSTable {
     file: File,
+    mmap: Option<Mmap>,
     bloom_filter: BloomFilter,
 }
 
@@ -217,34 +219,64 @@ impl SSTable {
         file.flush()?;
         file.sync_all()?;  // Use sync_all instead of sync_data for more thorough sync
 
-        Ok(SSTable { file, bloom_filter })
+        Ok(SSTable { file, mmap: None, bloom_filter })
     }
 
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, DbError> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .open(path.as_ref())?;
 
-        // Load footer to get bloom filter
-        file.seek(SeekFrom::End(-4))?;
-        let mut footer_size_bytes = [0u8; 4];
-        file.read_exact(&mut footer_size_bytes)?;
-        let footer_size = u32::from_le_bytes(footer_size_bytes) as usize;
+        // Create memory-mapped view of the file for faster reads
+        let mmap = unsafe { Mmap::map(&file) }.ok();
 
-        file.seek(SeekFrom::End(-(footer_size as i64 + 4)))?;
-        let mut footer_bytes = vec![0u8; footer_size];
-        file.read_exact(&mut footer_bytes)?;
-        let footer: Footer = bincode::deserialize(&footer_bytes)
-            .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
+        // Load footer to get bloom filter
+        let footer_size_and_bloom = if let Some(ref mmap_ref) = mmap {
+            // Use mmap for reading
+            let file_len = mmap_ref.len();
+            if file_len < 4 {
+                return Err(DbError::CorruptedWal("file too small"));
+            }
+            let footer_size_bytes = &mmap_ref[file_len - 4..];
+            let footer_size = u32::from_le_bytes([
+                footer_size_bytes[0],
+                footer_size_bytes[1],
+                footer_size_bytes[2],
+                footer_size_bytes[3],
+            ]) as usize;
+
+            if file_len < footer_size + 4 {
+                return Err(DbError::CorruptedWal("invalid footer size"));
+            }
+
+            let footer_start = file_len - footer_size - 4;
+            let footer_bytes = &mmap_ref[footer_start..footer_start + footer_size];
+            let footer: Footer = bincode::deserialize(footer_bytes)
+                .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
+            footer
+        } else {
+            // Fallback to regular file I/O if mmap fails
+            let mut file_mut = file.try_clone()?;
+            file_mut.seek(SeekFrom::End(-4))?;
+            let mut footer_size_bytes = [0u8; 4];
+            file_mut.read_exact(&mut footer_size_bytes)?;
+            let footer_size = u32::from_le_bytes(footer_size_bytes) as usize;
+
+            file_mut.seek(SeekFrom::End(-(footer_size as i64 + 4)))?;
+            let mut footer_bytes = vec![0u8; footer_size];
+            file_mut.read_exact(&mut footer_bytes)?;
+            bincode::deserialize(&footer_bytes)
+                .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?
+        };
 
         // Deserialize bloom filter using the stored metadata
         let bloom_filter = BloomFilter::deserialize_with_params(
-            footer.bloom_filter,
-            footer.bloom_filter_num_bits,
-            footer.bloom_filter_num_hashes,
+            footer_size_and_bloom.bloom_filter,
+            footer_size_and_bloom.bloom_filter_num_bits,
+            footer_size_and_bloom.bloom_filter_num_hashes,
         );
 
-        Ok(SSTable { file, bloom_filter })
+        Ok(SSTable { file, mmap, bloom_filter })
     }
 
     pub fn contains_key(&self, key: &[u8]) -> bool {
@@ -257,91 +289,193 @@ impl SSTable {
             return Ok(None);
         }
 
-        let mut file = self.file.try_clone()?;
-
-        file.seek(SeekFrom::End(-4))?;
-        let mut footer_size_bytes = [0u8; 4];
-        file.read_exact(&mut footer_size_bytes)?;
-        let footer_size = u32::from_le_bytes(footer_size_bytes) as usize;
-
-        file.seek(SeekFrom::End(-(footer_size as i64 + 4)))?;
-        let mut footer_bytes = vec![0u8; footer_size];
-        file.read_exact(&mut footer_bytes)?;
-        let footer: Footer = bincode::deserialize(&footer_bytes)
-            .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
-
-        for (i, block_offset) in footer.block_offsets.iter().enumerate() {
-            file.seek(SeekFrom::Start(*block_offset as u64))?;
-
-            let block_end = if i + 1 < footer.block_offsets.len() {
-                footer.block_offsets[i + 1]
-            } else {
-                file.metadata()?.len() as u32 - footer_size as u32 - 4
-            };
-
-            let block_size = (block_end - block_offset) as usize;
-            let mut block_data = vec![0u8; block_size];
-            file.read_exact(&mut block_data)?;
-
-            let block = Block::from_bytes(&block_data, footer.compression_type)?;
-            if let Some(entry) = block.search(key) {
-                return Ok(Some(entry));
+        // Use mmap if available, otherwise fall back to file I/O
+        if let Some(ref mmap) = self.mmap {
+            let file_len = mmap.len();
+            if file_len < 4 {
+                return Err(DbError::CorruptedWal("file too small"));
             }
-        }
 
-        Ok(None)
+            // Read footer from mmap
+            let footer_size_bytes = &mmap[file_len - 4..];
+            let footer_size = u32::from_le_bytes([
+                footer_size_bytes[0],
+                footer_size_bytes[1],
+                footer_size_bytes[2],
+                footer_size_bytes[3],
+            ]) as usize;
+
+            let footer_start = file_len - footer_size - 4;
+            let footer_bytes = &mmap[footer_start..footer_start + footer_size];
+            let footer: Footer = bincode::deserialize(footer_bytes)
+                .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
+
+            // Search blocks using mmap (no syscalls!)
+            for (i, block_offset) in footer.block_offsets.iter().enumerate() {
+                let block_end = if i + 1 < footer.block_offsets.len() {
+                    footer.block_offsets[i + 1]
+                } else {
+                    file_len as u32 - footer_size as u32 - 4
+                };
+
+                let block_size = (block_end - block_offset) as usize;
+                let block_data = &mmap[*block_offset as usize..*block_offset as usize + block_size];
+
+                let block = Block::from_bytes(block_data, footer.compression_type)?;
+                if let Some(entry) = block.search(key) {
+                    return Ok(Some(entry));
+                }
+            }
+
+            Ok(None)
+        } else {
+            // Fallback: use regular file I/O
+            let mut file = self.file.try_clone()?;
+
+            file.seek(SeekFrom::End(-4))?;
+            let mut footer_size_bytes = [0u8; 4];
+            file.read_exact(&mut footer_size_bytes)?;
+            let footer_size = u32::from_le_bytes(footer_size_bytes) as usize;
+
+            file.seek(SeekFrom::End(-(footer_size as i64 + 4)))?;
+            let mut footer_bytes = vec![0u8; footer_size];
+            file.read_exact(&mut footer_bytes)?;
+            let footer: Footer = bincode::deserialize(&footer_bytes)
+                .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
+
+            for (i, block_offset) in footer.block_offsets.iter().enumerate() {
+                file.seek(SeekFrom::Start(*block_offset as u64))?;
+
+                let block_end = if i + 1 < footer.block_offsets.len() {
+                    footer.block_offsets[i + 1]
+                } else {
+                    file.metadata()?.len() as u32 - footer_size as u32 - 4
+                };
+
+                let block_size = (block_end - block_offset) as usize;
+                let mut block_data = vec![0u8; block_size];
+                file.read_exact(&mut block_data)?;
+
+                let block = Block::from_bytes(&block_data, footer.compression_type)?;
+                if let Some(entry) = block.search(key) {
+                    return Ok(Some(entry));
+                }
+            }
+
+            Ok(None)
+        }
     }
 
     pub fn key_range(&self) -> Result<(Vec<u8>, Vec<u8>), DbError> {
-        let mut file = self.file.try_clone()?;
+        if let Some(ref mmap) = self.mmap {
+            let file_len = mmap.len();
+            if file_len < 4 {
+                return Err(DbError::CorruptedWal("file too small"));
+            }
 
-        file.seek(SeekFrom::End(-4))?;
-        let mut footer_size_bytes = [0u8; 4];
-        file.read_exact(&mut footer_size_bytes)?;
-        let footer_size = u32::from_le_bytes(footer_size_bytes) as usize;
+            let footer_size_bytes = &mmap[file_len - 4..];
+            let footer_size = u32::from_le_bytes([
+                footer_size_bytes[0],
+                footer_size_bytes[1],
+                footer_size_bytes[2],
+                footer_size_bytes[3],
+            ]) as usize;
 
-        file.seek(SeekFrom::End(-(footer_size as i64 + 4)))?;
-        let mut footer_bytes = vec![0u8; footer_size];
-        file.read_exact(&mut footer_bytes)?;
-        let footer: Footer = bincode::deserialize(&footer_bytes)
-            .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
+            let footer_start = file_len - footer_size - 4;
+            let footer_bytes = &mmap[footer_start..footer_start + footer_size];
+            let footer: Footer = bincode::deserialize(footer_bytes)
+                .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
 
-        Ok((footer.min_key, footer.max_key))
+            Ok((footer.min_key, footer.max_key))
+        } else {
+            let mut file = self.file.try_clone()?;
+
+            file.seek(SeekFrom::End(-4))?;
+            let mut footer_size_bytes = [0u8; 4];
+            file.read_exact(&mut footer_size_bytes)?;
+            let footer_size = u32::from_le_bytes(footer_size_bytes) as usize;
+
+            file.seek(SeekFrom::End(-(footer_size as i64 + 4)))?;
+            let mut footer_bytes = vec![0u8; footer_size];
+            file.read_exact(&mut footer_bytes)?;
+            let footer: Footer = bincode::deserialize(&footer_bytes)
+                .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
+
+            Ok((footer.min_key, footer.max_key))
+        }
     }
 
     pub fn read_all_entries(&self) -> Result<Vec<(Vec<u8>, Entry)>, DbError> {
-        let mut file = self.file.try_clone()?;
+        if let Some(ref mmap) = self.mmap {
+            let file_len = mmap.len();
+            if file_len < 4 {
+                return Err(DbError::CorruptedWal("file too small"));
+            }
 
-        file.seek(SeekFrom::End(-4))?;
-        let mut footer_size_bytes = [0u8; 4];
-        file.read_exact(&mut footer_size_bytes)?;
-        let footer_size = u32::from_le_bytes(footer_size_bytes) as usize;
+            let footer_size_bytes = &mmap[file_len - 4..];
+            let footer_size = u32::from_le_bytes([
+                footer_size_bytes[0],
+                footer_size_bytes[1],
+                footer_size_bytes[2],
+                footer_size_bytes[3],
+            ]) as usize;
 
-        file.seek(SeekFrom::End(-(footer_size as i64 + 4)))?;
-        let mut footer_bytes = vec![0u8; footer_size];
-        file.read_exact(&mut footer_bytes)?;
-        let footer: Footer = bincode::deserialize(&footer_bytes)
-            .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
+            let footer_start = file_len - footer_size - 4;
+            let footer_bytes = &mmap[footer_start..footer_start + footer_size];
+            let footer: Footer = bincode::deserialize(footer_bytes)
+                .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
 
-        let mut all_entries = Vec::new();
+            let mut all_entries = Vec::new();
 
-        for (i, block_offset) in footer.block_offsets.iter().enumerate() {
-            file.seek(SeekFrom::Start(*block_offset as u64))?;
+            for (i, block_offset) in footer.block_offsets.iter().enumerate() {
+                let block_end = if i + 1 < footer.block_offsets.len() {
+                    footer.block_offsets[i + 1]
+                } else {
+                    file_len as u32 - footer_size as u32 - 4
+                };
 
-            let block_end = if i + 1 < footer.block_offsets.len() {
-                footer.block_offsets[i + 1]
-            } else {
-                file.metadata()?.len() as u32 - footer_size as u32 - 4
-            };
+                let block_size = (block_end - block_offset) as usize;
+                let block_data = &mmap[*block_offset as usize..*block_offset as usize + block_size];
 
-            let block_size = (block_end - block_offset) as usize;
-            let mut block_data = vec![0u8; block_size];
-            file.read_exact(&mut block_data)?;
+                let block = Block::from_bytes(block_data, footer.compression_type)?;
+                all_entries.extend(block.entries.clone());
+            }
 
-            let block = Block::from_bytes(&block_data, footer.compression_type)?;
-            all_entries.extend(block.entries.clone());
+            Ok(all_entries)
+        } else {
+            let mut file = self.file.try_clone()?;
+
+            file.seek(SeekFrom::End(-4))?;
+            let mut footer_size_bytes = [0u8; 4];
+            file.read_exact(&mut footer_size_bytes)?;
+            let footer_size = u32::from_le_bytes(footer_size_bytes) as usize;
+
+            file.seek(SeekFrom::End(-(footer_size as i64 + 4)))?;
+            let mut footer_bytes = vec![0u8; footer_size];
+            file.read_exact(&mut footer_bytes)?;
+            let footer: Footer = bincode::deserialize(&footer_bytes)
+                .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
+
+            let mut all_entries = Vec::new();
+
+            for (i, block_offset) in footer.block_offsets.iter().enumerate() {
+                file.seek(SeekFrom::Start(*block_offset as u64))?;
+
+                let block_end = if i + 1 < footer.block_offsets.len() {
+                    footer.block_offsets[i + 1]
+                } else {
+                    file.metadata()?.len() as u32 - footer_size as u32 - 4
+                };
+
+                let block_size = (block_end - block_offset) as usize;
+                let mut block_data = vec![0u8; block_size];
+                file.read_exact(&mut block_data)?;
+
+                let block = Block::from_bytes(&block_data, footer.compression_type)?;
+                all_entries.extend(block.entries.clone());
+            }
+
+            Ok(all_entries)
         }
-
-        Ok(all_entries)
     }
 }

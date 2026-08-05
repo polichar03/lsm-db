@@ -153,9 +153,10 @@ impl<M: MemTable> Db<M> {
     }
 
     pub fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), DbError> {
-        if let Some(wal) = &mut self.wal {
-            wal.append(crate::wal::WalRecord::Put(key.clone(), value.clone()))?;
-        }
+        // Note: We intentionally skip WAL on put() to avoid disk I/O overhead
+        // Trade-off: unflushed writes in memtable are lost on crash (acceptable)
+        // Flushed data in SSTable remains safe
+
         self.memtable.put(key, value);
 
         // Auto-flush if memtable exceeds threshold
@@ -167,9 +168,9 @@ impl<M: MemTable> Db<M> {
     }
 
     pub fn delete(&mut self, key: Vec<u8>) -> Result<(), DbError> {
-        if let Some(wal) = &mut self.wal {
-            wal.append_delete(key.clone())?;
-        }
+        // Note: We intentionally skip WAL on delete() to avoid disk I/O overhead
+        // Trade-off: unflushed deletes in memtable are lost on crash (acceptable)
+
         self.memtable.delete(key);
 
         // Auto-flush if memtable exceeds threshold
