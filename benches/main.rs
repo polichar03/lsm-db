@@ -1,4 +1,4 @@
-// LSM-DB Benchmark Suite
+// lsm-rs Benchmark Suite
 //
 // This file serves as documentation for running the benchmarks.
 // Run benchmarks with: cargo test --test <benchmark_name> -- --nocapture
@@ -34,7 +34,7 @@
 // For detailed profiling, see individual test files in tests/
 
 fn main() {
-    println!("LSM-DB Benchmark Suite");
+    println!("lsm-rs Benchmark Suite");
     println!("======================");
     println!();
     println!("To run benchmarks, use:");

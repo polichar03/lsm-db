@@ -1,4 +1,4 @@
-# LSM-DB: Log-Structured Merge Database in Rust
+# lsm-rs: Log-Structured Merge Database in Rust
 
 A key-value database implementation using Log-Structured Merge-tree architecture.
 
