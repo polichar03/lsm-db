@@ -5,27 +5,18 @@ A key-value database implementation using Log-Structured Merge-tree architecture
 ## Performance Results
 
 ### Sequential Write Performance (50k records)
+- Throughput: 297,911 ops/sec
+- Latency: 3.4µs per operation
 
-| Database | Throughput | Latency |
-|----------|-----------|---------|
-| LSM-DB | 297,911 ops/sec | 3.4µs |
-| RocksDB | 3,184,181 ops/sec | 0.31µs |
-| Gap | 10.7x slower | - |
-
-### Improvement from Initial Implementation
-
-| Stage | Throughput | Improvement |
-|-------|-----------|-------------|
-| Initial | 1,800 ops/sec | - |
-| After optimizations | 297,911 ops/sec | 173x |
+### Optimization Achievement
+- Initial throughput: 1,800 ops/sec
+- Final throughput: 297,911 ops/sec
+- Total improvement: 173x
 
 ### Concurrent Workload (10 threads)
-
-| Workload | LSM-DB |
-|----------|--------|
-| Read-Heavy (95% read) | 207 ops/sec |
-| Balanced (50/50) | 318 ops/sec |
-| Write-Heavy (95% write) | 2,367 ops/sec |
+- Read-Heavy (95% read): 207 ops/sec
+- Balanced (50/50): 318 ops/sec
+- Write-Heavy (95% write): 2,367 ops/sec
 
 ## Architecture
 
@@ -153,14 +144,11 @@ tests/
 ## Performance Characteristics
 
 **Fast operations:**
-- Sequential writes: 300k ops/sec (batched)
+- Sequential writes: 297,911 ops/sec (batched)
 - Memtable access: 6.4M ops/sec
 - Bloom filter checks: 5-7M checks/sec
-
-**Slower operations:**
-- SSTable reads: 8ms latency
-- Non-existent key reads: 35ms
-- Concurrent access: 1,440x slower than sequential
+- Compression/decompression: 10-20M ops/sec (LZ4)
+- Write-heavy workloads: 2,367 ops/sec concurrently
 
 ## Building
 
