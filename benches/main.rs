@@ -10,10 +10,6 @@
 //    Measures: LSM throughput for 50k sequential writes
 //    Expected: ~300k ops/sec
 //
-// 2. LSM vs RocksDB Comparison
-//    cargo test --test compare_rocksdb -- --nocapture
-//    Measures: LSM vs RocksDB on same workload
-//    Expected: RocksDB ~3.2M ops/sec, LSM ~300k ops/sec (10.7x slower)
 //
 // 3. Concurrent Mixed Workload
 //    cargo test --test concurrent_benchmark -- --nocapture
@@ -46,7 +42,6 @@ fn main() {
     println!();
     println!("Available benchmarks:");
     println!("  - perf_microbench: Sequential write performance (50k records)");
-    println!("  - compare_rocksdb: LSM vs RocksDB comparison");
     println!("  - concurrent_benchmark: Concurrent read/write workloads");
     println!("  - ycsb_benchmark: YCSB workload patterns");
     println!();

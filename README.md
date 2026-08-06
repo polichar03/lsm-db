@@ -81,9 +81,6 @@ compression = "LZ4"
 # Sequential write benchmark
 cargo test --test perf_microbench --release -- --nocapture
 
-# LSM vs RocksDB
-cargo test --test compare_rocksdb --release -- --nocapture
-
 # Concurrent workload
 cargo test --test concurrent_benchmark --release -- --nocapture
 
@@ -113,7 +110,6 @@ src/
 tests/
 ├── basic.rs           # Unit tests
 ├── perf_microbench.rs # Sequential benchmark
-├── compare_rocksdb.rs # LSM vs RocksDB
 ├── concurrent_benchmark.rs
 └── ycsb_benchmark.rs
 ```
