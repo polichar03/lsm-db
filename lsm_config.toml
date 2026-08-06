@@ -7,6 +7,9 @@ sst_dir = "sst"
 # Size of each block in SSTable (bytes)
 block_size = 4096
 
+# Compression algorithm for SSTables (None, Snappy, LZ4, Zstd, Gzip)
+compression = "LZ4"
+
 [compaction]
 # Number of entries in memtable before flushing to SSTable
 flush_threshold = 8192

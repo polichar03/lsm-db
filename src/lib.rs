@@ -1,4 +1,8 @@
+#[global_allocator]
+static GLOBAL: jemallocator::Jemalloc = jemallocator::Jemalloc;
+
 pub mod db;
+pub mod fast_block_cache;
 pub mod entry;
 pub mod error;
 pub mod memtable;

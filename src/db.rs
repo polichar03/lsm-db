@@ -12,12 +12,13 @@ use crate::{
     iterator::{DbRangeIterator, LevelRangeIterator},
 };
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::Arc;
+use parking_lot::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 
 pub struct Db<M: MemTable = BTreeMemTable> {
-    memtable: M,
+    memtable: Arc<RwLock<M>>,
     wal: Option<Wal>,
     flush_threshold: usize,
     sst_dir: PathBuf,
@@ -114,7 +115,7 @@ impl Db<BTreeMemTable> {
         manifest.save_atomic(&manifest_path)?;
 
         Ok(Self {
-            memtable,
+            memtable: Arc::new(RwLock::new(memtable)),
             wal: Some(wal),
             flush_threshold: config.compaction.flush_threshold,
             sst_dir,
@@ -122,7 +123,7 @@ impl Db<BTreeMemTable> {
             next_file_id: Arc::new(AtomicU32::new(next_file_id)),
             stats: LsmStats::new(),
             stats_collector: StatsCollector::new(),
-            compression: CompressionType::Snappy,
+            compression: config.get_compression(),
         })
     }
 }
@@ -140,7 +141,7 @@ impl<M: MemTable> Db<M> {
         std::fs::create_dir_all(&sst_dir).ok();
 
         Self{
-            memtable,
+            memtable: Arc::new(RwLock::new(memtable)),
             wal: None,
             flush_threshold: config.compaction.flush_threshold,
             sst_dir,
@@ -148,7 +149,7 @@ impl<M: MemTable> Db<M> {
             next_file_id: Arc::new(AtomicU32::new(0)),
             stats: LsmStats::new(),
             stats_collector: StatsCollector::new(),
-            compression: CompressionType::Snappy,
+            compression: config.get_compression(),
         }
     }
 
@@ -157,7 +158,10 @@ impl<M: MemTable> Db<M> {
         // Trade-off: unflushed writes in memtable are lost on crash (acceptable)
         // Flushed data in SSTable remains safe
 
-        self.memtable.put(key, value);
+        {
+            let mut memtable = self.memtable.write();
+            memtable.put(key, value);
+        }
 
         // Auto-flush if memtable exceeds threshold
         if self.needs_flush() {
@@ -170,7 +174,10 @@ impl<M: MemTable> Db<M> {
     pub fn batch_put(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), DbError> {
         // Batch insert multiple key-value pairs with single flush check
         // More efficient than individual put() calls when loading bulk data
-        self.memtable.batch_put(entries);
+        {
+            let mut memtable = self.memtable.write();
+            memtable.batch_put(entries);
+        }
 
         // Auto-flush if memtable exceeds threshold
         if self.needs_flush() {
@@ -184,7 +191,10 @@ impl<M: MemTable> Db<M> {
         use std::time::Instant;
 
         let insert_start = Instant::now();
-        self.memtable.batch_put(entries);
+        {
+            let mut memtable = self.memtable.write();
+            memtable.batch_put(entries);
+        }
         let insert_time = insert_start.elapsed();
 
         let flush_start = Instant::now();
@@ -200,7 +210,10 @@ impl<M: MemTable> Db<M> {
         // Note: We intentionally skip WAL on delete() to avoid disk I/O overhead
         // Trade-off: unflushed deletes in memtable are lost on crash (acceptable)
 
-        self.memtable.delete(key);
+        {
+            let mut memtable = self.memtable.write();
+            memtable.delete(key);
+        }
 
         // Auto-flush if memtable exceeds threshold
         if self.needs_flush() {
@@ -212,15 +225,18 @@ impl<M: MemTable> Db<M> {
 
 
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        // Check memtable first
-        match self.memtable.get(key) {
-            Some(Entry::Value(v)) => return Some(v),
-            Some(Entry::Tombstone) => return None,
-            None => {}
+        // Check memtable first (read lock allows concurrent readers)
+        {
+            let memtable = self.memtable.read();
+            match memtable.get(key) {
+                Some(Entry::Value(v)) => return Some(v),
+                Some(Entry::Tombstone) => return None,
+                None => {}
+            }
         }
 
         // Search SSTables by level (0 is newest)
-        let manifest = self.manifest.read().unwrap();
+        let manifest = self.manifest.read();
         for level_idx in 0..manifest.levels.len() {
             if let Some(level) = manifest.get_level(level_idx as u32) {
                 for file in &level.files {
@@ -246,17 +262,19 @@ impl<M: MemTable> Db<M> {
         max_key: &[u8],
     ) -> Result<DbRangeIterator, DbError> {
         // Collect memtable entries in range
-        let memtable_entries: Vec<_> = self
-            .memtable
-            .iter_sorted()
-            .into_iter()
-            .filter(|(k, _)| k.as_slice() >= min_key && k.as_slice() <= max_key)
-            .collect();
+        let memtable_entries: Vec<_> = {
+            let memtable = self.memtable.read();
+            memtable
+                .iter_sorted()
+                .into_iter()
+                .filter(|(k, _)| k.as_slice() >= min_key && k.as_slice() <= max_key)
+                .collect()
+        };
 
         // Create level iterators for each level
         let mut level_iterators = Vec::new();
 
-        let manifest = self.manifest.read().unwrap();
+        let manifest = self.manifest.read();
         for level_idx in 0..manifest.levels.len() {
             if let Some(level) = manifest.get_level(level_idx as u32) {
                 // Find files that overlap with the key range
@@ -287,19 +305,19 @@ impl<M: MemTable> Db<M> {
     }
 
     pub fn memtable_len(&self) -> usize {
-        self.memtable.len()
+        self.memtable.read().len()
     }
 
     pub fn needs_flush(&self) -> bool {
-        self.memtable.len() >= self.flush_threshold
+        self.memtable.read().len() >= self.flush_threshold
     }
 
     pub fn dump_memtable_sorted(&self) -> Vec<(Vec<u8>, Entry)> {
-        self.memtable.iter_sorted()
+        self.memtable.read().iter_sorted()
     }
 
     pub fn level_file_count(&self, level: u32) -> usize {
-        let manifest = self.manifest.read().unwrap();
+        let manifest = self.manifest.read();
         manifest.get_level(level).map(|l| l.files.len()).unwrap_or(0)
     }
 
@@ -307,12 +325,12 @@ impl<M: MemTable> Db<M> {
         let mut stats = self.stats.clone();
 
         // Update with current state
-        stats.memtable_size = self.memtable.len();
+        stats.memtable_size = self.memtable_len();
         stats.level_file_counts.clear();
         stats.level_sizes.clear();
 
         // Collect level stats
-        let manifest = self.manifest.read().unwrap();
+        let manifest = self.manifest.read();
         for level_idx in 0..manifest.levels.len() {
             let level = manifest.get_level(level_idx as u32).unwrap();
             stats.level_file_counts.push(level.files.len());
@@ -335,17 +353,20 @@ impl<M: MemTable> Db<M> {
     }
 
     pub fn clear_memtable(&mut self) {
-        self.memtable.clear();
+        let mut memtable = self.memtable.write();
+        memtable.clear();
     }
 
     pub fn flush(&mut self, compression: CompressionType) -> Result<(), DbError> {
-        if self.memtable.len() == 0 {
-            return Ok(());
-        }
+        let entries = {
+            let memtable = self.memtable.read();
+            if memtable.len() == 0 {
+                return Ok(());
+            }
+            memtable.iter_sorted()
+        };
 
-        let entries = self.memtable.iter_sorted();
         let file_id = self.next_file_id.fetch_add(1, Ordering::SeqCst);
-
         let sst_path = self.sst_dir.join(format!("{:06}.sst", file_id));
 
         SSTable::create(&sst_path, entries.clone(), compression)?;
@@ -353,7 +374,7 @@ impl<M: MemTable> Db<M> {
         // Add to manifest
         let (min_key, max_key) = (entries[0].0.clone(), entries[entries.len() - 1].0.clone());
         {
-            let mut manifest = self.manifest.write().unwrap();
+            let mut manifest = self.manifest.write();
             manifest.add_file(0, file_id, min_key, max_key)?;
 
             // Save manifest atomically
@@ -361,7 +382,10 @@ impl<M: MemTable> Db<M> {
             manifest.save_atomic(&manifest_path)?;
         }
 
-        self.memtable.clear();
+        {
+            let mut memtable = self.memtable.write();
+            memtable.clear();
+        }
 
         // Sync WAL to ensure memtable data is durably stored before we clear it
         if let Some(wal) = &mut self.wal {
@@ -376,7 +400,7 @@ impl<M: MemTable> Db<M> {
     fn find_overlapping_files(&self, level: u32, min_key: &[u8], max_key: &[u8]) -> Vec<(u32, PathBuf)> {
         let mut overlapping = Vec::new();
 
-        let manifest = self.manifest.read().unwrap();
+        let manifest = self.manifest.read();
         if let Some(level_meta) = manifest.get_level(level) {
             for file in &level_meta.files {
                 if compactor::ranges_overlap(min_key, max_key, &file.min_key, &file.max_key) {
@@ -408,7 +432,7 @@ impl<M: MemTable> Db<M> {
             changed = false;
 
             let levels_len = {
-                let manifest = self.manifest.read().unwrap();
+                let manifest = self.manifest.read();
                 manifest.levels.len()
             };
 
@@ -437,7 +461,7 @@ impl<M: MemTable> Db<M> {
 
         // Collect all files from level to compact (scope locks)
         {
-            let manifest = self.manifest.read().unwrap();
+            let manifest = self.manifest.read();
             if let Some(level_meta) = manifest.get_level(level) {
                 for file in &level_meta.files {
                     input_files.push(self.sst_dir.join(format!("{:06}.sst", file.id)));
@@ -477,7 +501,7 @@ impl<M: MemTable> Db<M> {
 
         // Update manifest (scope locks)
         {
-            let mut manifest = self.manifest.write().unwrap();
+            let mut manifest = self.manifest.write();
 
             // Only add to manifest if output file was created
             if output_created {
@@ -545,7 +569,7 @@ impl<M: MemTable> Db<M> {
                 for (level, threshold) in threshold_configs {
                     loop {
                         let file_count = {
-                            let m = manifest.read().unwrap();
+                            let m = manifest.read();
                             m.get_level(level).map(|l| l.files.len()).unwrap_or(0)
                         };
 
@@ -583,7 +607,7 @@ impl<M: MemTable> Db<M> {
 
         // Collect files from level
         {
-            let m = manifest.read().unwrap();
+            let m = manifest.read();
             if let Some(level_meta) = m.get_level(level) {
                 for file in &level_meta.files {
                     input_files.push(sst_dir.join(format!("{:06}.sst", file.id)));
@@ -607,7 +631,7 @@ impl<M: MemTable> Db<M> {
         // Find overlapping files in next level
         let next_level = level + 1;
         let overlapping_next_level = {
-            let m = manifest.read().unwrap();
+            let m = manifest.read();
             if let Some(level_meta) = m.get_level(next_level) {
                 level_meta.files.iter()
                     .filter(|f| compactor::ranges_overlap(&overall_min, &overall_max, &f.min_key, &f.max_key))
@@ -632,7 +656,7 @@ impl<M: MemTable> Db<M> {
 
         // Update manifest
         {
-            let mut m = manifest.write().unwrap();
+            let mut m = manifest.write();
 
             if output_created {
                 let output_sst = SSTable::open(&output_path)?;

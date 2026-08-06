@@ -1,6 +1,7 @@
 use serde::{Serialize, Deserialize};
 use std::path::Path;
 use crate::error::DbError;
+use crate::compression::CompressionType;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -12,6 +13,12 @@ pub struct Config {
 pub struct StorageConfig {
     pub sst_dir: String,
     pub block_size: usize,
+    #[serde(default = "default_compression")]
+    pub compression: String,
+}
+
+fn default_compression() -> String {
+    "LZ4".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +35,7 @@ impl Default for Config {
             storage: StorageConfig {
                 sst_dir: "sst".to_string(),
                 block_size: 4096,
+                compression: "LZ4".to_string(),
             },
             compaction: CompactionConfig {
                 flush_threshold: 1024,
@@ -56,5 +64,16 @@ impl Config {
             .map_err(|_| DbError::CorruptedWal("failed to serialize config"))?;
         std::fs::write(path, contents)?;
         Ok(())
+    }
+
+    pub fn get_compression(&self) -> CompressionType {
+        match self.storage.compression.as_str() {
+            "None" => CompressionType::None,
+            "Snappy" => CompressionType::Snappy,
+            "LZ4" => CompressionType::LZ4,
+            "Zstd" => CompressionType::Zstd,
+            "Gzip" => CompressionType::Gzip,
+            _ => CompressionType::Snappy, // default to Snappy
+        }
     }
 }

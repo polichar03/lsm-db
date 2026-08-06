@@ -1,0 +1,24 @@
+# LSM Database Configuration
+
+[storage]
+# Directory where SSTables are stored
+sst_dir = "sst"
+
+# Size of each block in SSTable (bytes)
+block_size = 4096
+
+# Compression algorithm for SSTables (None, Snappy, LZ4, Zstd, Gzip)
+compression = "Snappy"
+
+[compaction]
+# Number of entries in memtable before flushing to SSTable
+flush_threshold = 8192
+
+# Number of Level 0 files before triggering compaction
+level_0_threshold = 4
+
+# Size multiplier between levels (each level is 10x larger)
+level_multiplier = 10
+
+# Maximum number of levels in the LSM tree
+max_levels = 4

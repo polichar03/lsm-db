@@ -7,6 +7,7 @@ use crate::entry::Entry;
 use crate::error::DbError;
 use crate::compression::CompressionType;
 use crate::bloom_filter::BloomFilter;
+use crate::fast_block_cache::FastBlockCache;
 use serde::{Serialize, Deserialize};
 
 const BLOCK_SIZE: usize = 4096; // 4KB
@@ -147,6 +148,7 @@ pub struct SSTable {
     file: File,
     mmap: Option<Mmap>,
     bloom_filter: BloomFilter,
+    block_cache: FastBlockCache,
 }
 
 impl SSTable {
@@ -219,7 +221,12 @@ impl SSTable {
         file.flush()?;
         file.sync_all()?;  // Use sync_all instead of sync_data for more thorough sync
 
-        Ok(SSTable { file, mmap: None, bloom_filter })
+        Ok(SSTable {
+            file,
+            mmap: None,
+            bloom_filter,
+            block_cache: FastBlockCache::new(32),
+        })
     }
 
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, DbError> {
@@ -276,7 +283,12 @@ impl SSTable {
             footer_size_and_bloom.bloom_filter_num_hashes,
         );
 
-        Ok(SSTable { file, mmap, bloom_filter })
+        Ok(SSTable {
+            file,
+            mmap,
+            bloom_filter,
+            block_cache: FastBlockCache::new(32),
+        })
     }
 
     pub fn contains_key(&self, key: &[u8]) -> bool {
@@ -310,18 +322,30 @@ impl SSTable {
             let footer: Footer = bincode::deserialize(footer_bytes)
                 .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
 
-            // Search blocks using mmap (no syscalls!)
+            // Search blocks using mmap with block cache (aggressive optimization)
             for (i, block_offset) in footer.block_offsets.iter().enumerate() {
-                let block_end = if i + 1 < footer.block_offsets.len() {
-                    footer.block_offsets[i + 1]
+                let block_id = i as u32;
+
+                // Check cache first (no decompression needed!)
+                let block = if let Some(cached) = self.block_cache.get(block_id) {
+                    Block::from_bytes(&cached, footer.compression_type)?
                 } else {
-                    file_len as u32 - footer_size as u32 - 4
+                    // Not cached, decompress and cache it
+                    let block_end = if i + 1 < footer.block_offsets.len() {
+                        footer.block_offsets[i + 1]
+                    } else {
+                        file_len as u32 - footer_size as u32 - 4
+                    };
+
+                    let block_size = (block_end - block_offset) as usize;
+                    let block_data = &mmap[*block_offset as usize..*block_offset as usize + block_size];
+
+                    let compressed = block_data.to_vec();
+                    self.block_cache.insert(block_id, compressed.clone());
+
+                    Block::from_bytes(&compressed, footer.compression_type)?
                 };
 
-                let block_size = (block_end - block_offset) as usize;
-                let block_data = &mmap[*block_offset as usize..*block_offset as usize + block_size];
-
-                let block = Block::from_bytes(block_data, footer.compression_type)?;
                 if let Some(entry) = block.search(key) {
                     return Ok(Some(entry));
                 }
@@ -344,19 +368,30 @@ impl SSTable {
                 .map_err(|_| DbError::CorruptedWal("failed to deserialize footer"))?;
 
             for (i, block_offset) in footer.block_offsets.iter().enumerate() {
-                file.seek(SeekFrom::Start(*block_offset as u64))?;
+                let block_id = i as u32;
 
-                let block_end = if i + 1 < footer.block_offsets.len() {
-                    footer.block_offsets[i + 1]
+                // Check cache first
+                let block = if let Some(cached) = self.block_cache.get(block_id) {
+                    Block::from_bytes(&cached, footer.compression_type)?
                 } else {
-                    file.metadata()?.len() as u32 - footer_size as u32 - 4
+                    // Not cached, read and cache it
+                    file.seek(SeekFrom::Start(*block_offset as u64))?;
+
+                    let block_end = if i + 1 < footer.block_offsets.len() {
+                        footer.block_offsets[i + 1]
+                    } else {
+                        file.metadata()?.len() as u32 - footer_size as u32 - 4
+                    };
+
+                    let block_size = (block_end - block_offset) as usize;
+                    let mut block_data = vec![0u8; block_size];
+                    file.read_exact(&mut block_data)?;
+
+                    self.block_cache.insert(block_id, block_data.clone());
+
+                    Block::from_bytes(&block_data, footer.compression_type)?
                 };
 
-                let block_size = (block_end - block_offset) as usize;
-                let mut block_data = vec![0u8; block_size];
-                file.read_exact(&mut block_data)?;
-
-                let block = Block::from_bytes(&block_data, footer.compression_type)?;
                 if let Some(entry) = block.search(key) {
                     return Ok(Some(entry));
                 }
